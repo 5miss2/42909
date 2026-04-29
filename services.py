@@ -1,6 +1,7 @@
 from datetime import datetime, date, timedelta
 from sqlalchemy.orm import Session
 from sqlalchemy import func, or_, and_
+from sqlalchemy.exc import SQLAlchemyError
 from models import (
     Clothing, Customer, Appointment, RentalOrder, 
     CleaningRecord, DamageRecord, LateFee, Payment
@@ -20,6 +21,19 @@ def generate_order_number():
     random_suffix = ''.join(random.choices(string.ascii_uppercase + string.digits, k=4))
     return f"REN{timestamp}{random_suffix}"
 
+class TransactionError(Exception):
+    def __init__(self, message: str, original_error: Exception = None):
+        self.message = message
+        self.original_error = original_error
+        super().__init__(self.message)
+
+def handle_transaction_error(db: Session, error: Exception, operation: str) -> TransactionError:
+    try:
+        db.rollback()
+    except:
+        pass
+    return TransactionError(f"{operation}失败: {str(error)}", error)
+
 class PaymentService:
     @staticmethod
     def add_payment(db: Session, order_id: int, payment_type: str, amount: float, 
@@ -31,34 +45,55 @@ class PaymentService:
         if payment_type not in valid_types:
             return None, f"无效的支付类型，有效类型: {valid_types}"
         
-        order = db.query(RentalOrder).filter(RentalOrder.id == order_id).first()
-        if not order:
-            return None, "订单不存在"
-        
-        payment = Payment(
-            order_id=order_id,
-            payment_type=payment_type,
-            amount=amount,
-            payment_method=payment_method,
-            transaction_id=transaction_id,
-            notes=notes
-        )
-        db.add(payment)
-        
-        if payment_type != "deposit_refund":
-            order.paid_amount += amount
-        
-        db.commit()
-        db.refresh(payment)
-        return payment, "支付记录添加成功"
+        try:
+            order = db.query(RentalOrder).filter(RentalOrder.id == order_id).first()
+            if not order:
+                return None, "订单不存在"
+            
+            payment = Payment(
+                order_id=order_id,
+                payment_type=payment_type,
+                amount=amount,
+                payment_method=payment_method,
+                transaction_id=transaction_id,
+                notes=notes
+            )
+            db.add(payment)
+            
+            if payment_type != "deposit_refund":
+                order.paid_amount += amount
+            
+            db.flush()
+            return payment, "支付记录添加成功"
+        except SQLAlchemyError as e:
+            return None, f"数据库错误: {str(e)}"
     
     @staticmethod
     def get_payments_by_order(db: Session, order_id: int):
-        return db.query(Payment).filter(Payment.order_id == order_id).all()
+        return db.query(Payment).filter(Payment.order_id == order_id).order_by(Payment.payment_date).all()
     
     @staticmethod
     def get_payments_by_type(db: Session, payment_type: str):
-        return db.query(Payment).filter(Payment.payment_type == payment_type).all()
+        return db.query(Payment).filter(Payment.payment_type == payment_type).order_by(Payment.payment_date.desc()).all()
+    
+    @staticmethod
+    def get_payment_summary(db: Session, order_id: int):
+        payments = db.query(Payment).filter(Payment.order_id == order_id).all()
+        
+        total_paid = sum(p.amount for p in payments if p.payment_type != "deposit_refund")
+        total_refunded = sum(p.amount for p in payments if p.payment_type == "deposit_refund")
+        
+        deposit_paid = sum(p.amount for p in payments if p.payment_type == "deposit")
+        deposit_refunded = sum(p.amount for p in payments if p.payment_type == "deposit_refund")
+        
+        return {
+            "total_paid": total_paid,
+            "total_refunded": total_refunded,
+            "net_paid": total_paid - total_refunded,
+            "deposit_paid": deposit_paid,
+            "deposit_refunded": deposit_refunded,
+            "deposit_balance": deposit_paid - deposit_refunded
+        }
     
     @staticmethod
     def refund_deposit(db: Session, order_id: int, amount: float = None, payment_method: str = None):
@@ -69,25 +104,30 @@ class PaymentService:
         if order.status != "returned":
             return None, "只有已归还的订单才能退还押金"
         
-        total_payments = sum(p.amount for p in order.payments if p.payment_type != "deposit_refund")
-        total_refunds = sum(p.amount for p in order.payments if p.payment_type == "deposit_refund")
-        
-        max_refund = min(order.deposit, total_payments - total_refunds)
+        summary = PaymentService.get_payment_summary(db, order_id)
+        max_refund = min(order.deposit, summary['deposit_balance'])
         
         if amount is None:
             amount = max_refund
         elif amount > max_refund:
-            return None, f"退还金额不能超过可退还金额 ¥{max_refund}"
+            return None, f"退还金额不能超过可退还金额 ¥{max_refund:.2f}"
         
         if amount <= 0:
             return None, "退还金额必须大于0"
         
-        payment, message = PaymentService.add_payment(
-            db, order_id, "deposit_refund", amount, payment_method,
-            notes=f"押金退还，原押金: ¥{order.deposit}"
-        )
-        
-        return payment, f"押金退还成功: ¥{amount}"
+        try:
+            payment, message = PaymentService.add_payment(
+                db, order_id, "deposit_refund", amount, payment_method,
+                notes=f"押金退还，原押金: ¥{order.deposit:.2f}"
+            )
+            
+            if payment:
+                db.commit()
+                return payment, f"押金退还成功: ¥{amount:.2f}"
+            return None, message
+        except SQLAlchemyError as e:
+            db.rollback()
+            return None, f"押金退还失败: {str(e)}"
 
 class ClothingService:
     @staticmethod
@@ -106,27 +146,30 @@ class ClothingService:
         except ValidationError as e:
             return None, str(e)
         
-        clothing = Clothing(
-            name=data['name'],
-            category=data['category'],
-            size=data['size'],
-            color=data['color'],
-            price_per_day=data['price_per_day'],
-            deposit=data['deposit'],
-            description=data['description'],
-            status="available"
-        )
-        db.add(clothing)
-        db.commit()
-        db.refresh(clothing)
-        return clothing, "服装添加成功"
+        try:
+            clothing = Clothing(
+                name=data['name'],
+                category=data['category'],
+                size=data['size'],
+                color=data['color'],
+                price_per_day=data['price_per_day'],
+                deposit=data['deposit'],
+                description=data['description'],
+                status="available"
+            )
+            db.add(clothing)
+            db.flush()
+            return clothing, "服装添加成功"
+        except SQLAlchemyError as e:
+            db.rollback()
+            return None, f"数据库错误: {str(e)}"
     
     @staticmethod
     def get_all_clothing(db: Session, status: str = None):
         query = db.query(Clothing)
         if status and validate_clothing_status(status):
             query = query.filter(Clothing.status == status)
-        return query.all()
+        return query.order_by(Clothing.id).all()
     
     @staticmethod
     def get_clothing_by_id(db: Session, clothing_id: int):
@@ -156,12 +199,12 @@ class ClothingService:
         if max_price is not None and validate_positive_number(max_price):
             query = query.filter(Clothing.price_per_day <= max_price)
         
-        return query.all()
+        return query.order_by(Clothing.id).all()
     
     @staticmethod
     def get_clothing_categories(db: Session):
         categories = db.query(Clothing.category).distinct().all()
-        return [c[0] for c in categories]
+        return [c[0] for c in categories if c[0]]
     
     @staticmethod
     def update_clothing_status(db: Session, clothing_id: int, status: str):
@@ -171,7 +214,7 @@ class ClothingService:
         clothing = db.query(Clothing).filter(Clothing.id == clothing_id).first()
         if clothing:
             clothing.status = status
-            db.commit()
+            db.flush()
             return True, "状态更新成功"
         return False, "服装不存在"
     
@@ -192,7 +235,7 @@ class ClothingService:
                 
                 setattr(clothing, key, value)
         
-        db.commit()
+        db.flush()
         return True, "服装信息更新成功"
     
     @staticmethod
@@ -204,14 +247,18 @@ class ClothingService:
         if clothing.status == "rented":
             return False, "该服装正在租赁中，无法删除"
         
-        db.query(Appointment).filter(Appointment.clothing_id == clothing_id).delete()
-        db.query(CleaningRecord).filter(CleaningRecord.clothing_id == clothing_id).delete()
-        db.query(DamageRecord).filter(DamageRecord.clothing_id == clothing_id).delete()
-        db.query(RentalOrder).filter(RentalOrder.clothing_id == clothing_id).delete()
-        
-        db.delete(clothing)
-        db.commit()
-        return True, "服装删除成功"
+        try:
+            db.query(Appointment).filter(Appointment.clothing_id == clothing_id).delete()
+            db.query(CleaningRecord).filter(CleaningRecord.clothing_id == clothing_id).delete()
+            db.query(DamageRecord).filter(DamageRecord.clothing_id == clothing_id).delete()
+            db.query(RentalOrder).filter(RentalOrder.clothing_id == clothing_id).delete()
+            
+            db.delete(clothing)
+            db.commit()
+            return True, "服装删除成功"
+        except SQLAlchemyError as e:
+            db.rollback()
+            return False, f"删除失败: {str(e)}"
 
 class CustomerService:
     @staticmethod
@@ -226,20 +273,23 @@ class CustomerService:
         except ValidationError as e:
             return None, str(e)
         
-        existing = db.query(Customer).filter(Customer.phone == data['phone']).first()
-        if existing:
-            return existing, "客户已存在，返回现有客户信息"
-        
-        customer = Customer(
-            name=data['name'],
-            phone=data['phone'],
-            id_card=data['id_card'],
-            address=data['address']
-        )
-        db.add(customer)
-        db.commit()
-        db.refresh(customer)
-        return customer, "客户添加成功"
+        try:
+            existing = db.query(Customer).filter(Customer.phone == data['phone']).first()
+            if existing:
+                return existing, "客户已存在，返回现有客户信息"
+            
+            customer = Customer(
+                name=data['name'],
+                phone=data['phone'],
+                id_card=data['id_card'],
+                address=data['address']
+            )
+            db.add(customer)
+            db.flush()
+            return customer, "客户添加成功"
+        except SQLAlchemyError as e:
+            db.rollback()
+            return None, f"数据库错误: {str(e)}"
     
     @staticmethod
     def get_customer_by_id(db: Session, customer_id: int):
@@ -253,7 +303,7 @@ class CustomerService:
     
     @staticmethod
     def get_all_customers(db: Session):
-        return db.query(Customer).all()
+        return db.query(Customer).order_by(Customer.id).all()
     
     @staticmethod
     def search_customers(db: Session, keyword: str = None, min_rentals: int = None):
@@ -267,9 +317,9 @@ class CustomerService:
                 )
             )
         
-        customers = query.all()
+        customers = query.order_by(Customer.id).all()
         
-        if min_rentals is not None:
+        if min_rentals is not None and min_rentals > 0:
             customers = [c for c in customers if len(c.rentals) >= min_rentals]
         
         return customers
@@ -289,7 +339,7 @@ class CustomerService:
                 
                 setattr(customer, key, value)
         
-        db.commit()
+        db.flush()
         return True, "客户信息更新成功"
     
     @staticmethod
@@ -309,28 +359,31 @@ class AppointmentService:
         if not appointment_date:
             return None, "预约时间不能为空"
         
-        clothing = db.query(Clothing).filter(Clothing.id == clothing_id).first()
-        if not clothing:
-            return None, "服装不存在"
-        
-        if clothing.status != "available":
-            return None, f"该服装当前状态为{clothing.status}，无法预约"
-        
-        customer = db.query(Customer).filter(Customer.id == customer_id).first()
-        if not customer:
-            return None, "客户不存在"
-        
-        appointment = Appointment(
-            customer_id=customer_id,
-            clothing_id=clothing_id,
-            appointment_date=appointment_date,
-            status="scheduled",
-            notes=sanitize_string(notes)
-        )
-        db.add(appointment)
-        db.commit()
-        db.refresh(appointment)
-        return appointment, "预约成功"
+        try:
+            clothing = db.query(Clothing).filter(Clothing.id == clothing_id).first()
+            if not clothing:
+                return None, "服装不存在"
+            
+            if clothing.status != "available":
+                return None, f"该服装当前状态为{clothing.status}，无法预约"
+            
+            customer = db.query(Customer).filter(Customer.id == customer_id).first()
+            if not customer:
+                return None, "客户不存在"
+            
+            appointment = Appointment(
+                customer_id=customer_id,
+                clothing_id=clothing_id,
+                appointment_date=appointment_date,
+                status="scheduled",
+                notes=sanitize_string(notes)
+            )
+            db.add(appointment)
+            db.flush()
+            return appointment, "预约成功"
+        except SQLAlchemyError as e:
+            db.rollback()
+            return None, f"数据库错误: {str(e)}"
     
     @staticmethod
     def get_appointment_by_id(db: Session, appointment_id: int):
@@ -349,7 +402,7 @@ class AppointmentService:
         if reason:
             appointment.notes = (appointment.notes or "") + f"\n取消原因: {reason}"
         
-        db.commit()
+        db.flush()
         return True, "预约已取消"
     
     @staticmethod
@@ -366,7 +419,7 @@ class AppointmentService:
         if notes:
             appointment.notes = (appointment.notes or "") + f"\n完成备注: {notes}"
         
-        db.commit()
+        db.flush()
         return True, "预约已完成"
     
     @staticmethod
@@ -376,11 +429,11 @@ class AppointmentService:
         return db.query(Appointment).filter(
             Appointment.appointment_date >= start_of_day,
             Appointment.appointment_date <= end_of_day
-        ).all()
+        ).order_by(Appointment.appointment_date).all()
     
     @staticmethod
     def get_appointments_by_customer(db: Session, customer_id: int):
-        return db.query(Appointment).filter(Appointment.customer_id == customer_id).all()
+        return db.query(Appointment).filter(Appointment.customer_id == customer_id).order_by(Appointment.appointment_date.desc()).all()
     
     @staticmethod
     def get_upcoming_appointments(db: Session, days: int = 7):
@@ -399,63 +452,72 @@ class RentalService:
                       paid_amount: float = 0, payment_method: str = None,
                       notes: str = None):
         try:
-            data = validate_and_sanitize_rental_data({
-                'customer_id': customer_id,
-                'clothing_id': clothing_id,
-                'rental_date': rental_date,
-                'expected_return_date': expected_return_date,
-                'paid_amount': paid_amount,
-                'payment_method': payment_method
-            })
-        except ValidationError as e:
-            return None, str(e)
-        
-        clothing = db.query(Clothing).filter(Clothing.id == clothing_id).first()
-        if not clothing:
-            return None, "服装不存在"
-        
-        if clothing.status not in ["available", "reserved"]:
-            return None, f"该服装当前状态为{clothing.status}，无法租赁"
-        
-        customer = db.query(Customer).filter(Customer.id == customer_id).first()
-        if not customer:
-            return None, "客户不存在"
-        
-        rental_days = (expected_return_date - rental_date).days
-        total_amount = rental_days * clothing.price_per_day
-        deposit = clothing.deposit
-        
-        order_number = generate_order_number()
-        
-        order = RentalOrder(
-            order_number=order_number,
-            customer_id=customer_id,
-            clothing_id=clothing_id,
-            rental_date=rental_date,
-            expected_return_date=expected_return_date,
-            daily_price=clothing.price_per_day,
-            deposit=deposit,
-            total_amount=total_amount,
-            paid_amount=paid_amount,
-            status="confirmed",
-            notes=sanitize_string(notes)
-        )
-        db.add(order)
-        
-        ClothingService.update_clothing_status(db, clothing_id, "rented")
-        
-        if paid_amount > 0:
-            payment = Payment(
-                order=order,
-                payment_type="rental",
-                amount=paid_amount,
-                payment_method=payment_method
+            try:
+                data = validate_and_sanitize_rental_data({
+                    'customer_id': customer_id,
+                    'clothing_id': clothing_id,
+                    'rental_date': rental_date,
+                    'expected_return_date': expected_return_date,
+                    'paid_amount': paid_amount,
+                    'payment_method': payment_method
+                })
+            except ValidationError as e:
+                return None, str(e)
+            
+            clothing = db.query(Clothing).filter(
+                Clothing.id == clothing_id
+            ).with_for_update().first()
+            
+            if not clothing:
+                return None, "服装不存在"
+            
+            if clothing.status not in ["available", "reserved"]:
+                return None, f"该服装当前状态为{clothing.status}，无法租赁"
+            
+            customer = db.query(Customer).filter(Customer.id == customer_id).first()
+            if not customer:
+                return None, "客户不存在"
+            
+            rental_days = (expected_return_date - rental_date).days
+            total_amount = rental_days * clothing.price_per_day
+            deposit = clothing.deposit
+            
+            order_number = generate_order_number()
+            
+            order = RentalOrder(
+                order_number=order_number,
+                customer_id=customer_id,
+                clothing_id=clothing_id,
+                rental_date=rental_date,
+                expected_return_date=expected_return_date,
+                daily_price=clothing.price_per_day,
+                deposit=deposit,
+                total_amount=total_amount,
+                paid_amount=paid_amount,
+                status="confirmed",
+                notes=sanitize_string(notes)
             )
-            db.add(payment)
-        
-        db.commit()
-        db.refresh(order)
-        return order, "租赁订单创建成功"
+            db.add(order)
+            db.flush()
+            
+            clothing.status = "rented"
+            
+            if paid_amount > 0:
+                payment = Payment(
+                    order=order,
+                    payment_type="rental",
+                    amount=paid_amount,
+                    payment_method=payment_method
+                )
+                db.add(payment)
+            
+            db.commit()
+            db.refresh(order)
+            return order, "租赁订单创建成功"
+            
+        except SQLAlchemyError as e:
+            db.rollback()
+            return None, f"创建订单失败: {str(e)}"
     
     @staticmethod
     def get_order_by_id(db: Session, order_id: int):
@@ -468,64 +530,69 @@ class RentalService:
     @staticmethod
     def return_clothing(db: Session, order_id: int, actual_return_date: date = None, 
                        check_damage: bool = False, damage_description: str = None):
-        order = db.query(RentalOrder).filter(RentalOrder.id == order_id).first()
-        if not order:
-            return None, "订单不存在"
-        
-        if order.status in ["returned", "cancelled"]:
-            return None, f"订单当前状态为{order.status}，无法归还"
-        
-        if actual_return_date is None:
-            actual_return_date = date.today()
-        
-        order.actual_return_date = actual_return_date
-        order.status = "returned"
-        
-        late_days = (actual_return_date - order.expected_return_date).days
-        late_fee_record = None
-        
-        if late_days > 0:
-            daily_rate = order.daily_price
-            total_late_fee = late_days * daily_rate
+        try:
+            order = db.query(RentalOrder).filter(RentalOrder.id == order_id).with_for_update().first()
+            if not order:
+                return None, "订单不存在"
             
-            late_fee_record = LateFee(
-                order=order,
-                late_days=late_days,
-                daily_rate=daily_rate,
-                total_late_fee=total_late_fee,
-                is_paid=False
-            )
-            db.add(late_fee_record)
-        
-        clothing_status = "cleaning" if not check_damage else "available"
-        ClothingService.update_clothing_status(db, order.clothing_id, clothing_status)
-        
-        if clothing_status == "cleaning":
-            cleaning_record = CleaningRecord(
-                clothing_id=order.clothing_id,
-                cleaned_date=actual_return_date
-            )
-            db.add(cleaning_record)
-        
-        if damage_description:
-            damage_record = DamageRecord(
-                order_id=order.id,
-                clothing_id=order.clothing_id,
-                damage_date=actual_return_date,
-                damage_description=damage_description,
-                status="reported"
-            )
-            db.add(damage_record)
-            ClothingService.update_clothing_status(db, order.clothing_id, "damaged")
-        
-        db.commit()
-        db.refresh(order)
-        
-        message = "归还成功"
-        if late_days > 0:
-            message += f"，逾期{late_days}天，产生逾期费用{total_late_fee}元"
-        
-        return order, message
+            if order.status in ["returned", "cancelled"]:
+                return None, f"订单当前状态为{order.status}，无法归还"
+            
+            if actual_return_date is None:
+                actual_return_date = date.today()
+            
+            order.actual_return_date = actual_return_date
+            order.status = "returned"
+            
+            late_days = (actual_return_date - order.expected_return_date).days
+            total_late_fee = 0
+            
+            if late_days > 0:
+                daily_rate = order.daily_price
+                total_late_fee = late_days * daily_rate
+                
+                late_fee_record = LateFee(
+                    order=order,
+                    late_days=late_days,
+                    daily_rate=daily_rate,
+                    total_late_fee=total_late_fee,
+                    is_paid=False
+                )
+                db.add(late_fee_record)
+            
+            if damage_description and damage_description.strip():
+                damage_record = DamageRecord(
+                    order_id=order.id,
+                    clothing_id=order.clothing_id,
+                    damage_date=actual_return_date,
+                    damage_description=damage_description,
+                    status="reported"
+                )
+                db.add(damage_record)
+                ClothingService.update_clothing_status(db, order.clothing_id, "damaged")
+            else:
+                if check_damage:
+                    ClothingService.update_clothing_status(db, order.clothing_id, "available")
+                else:
+                    ClothingService.update_clothing_status(db, order.clothing_id, "cleaning")
+                    cleaning_record = CleaningRecord(
+                        clothing_id=order.clothing_id,
+                        cleaned_date=actual_return_date
+                    )
+                    db.add(cleaning_record)
+            
+            db.commit()
+            db.refresh(order)
+            
+            message = "归还成功"
+            if late_days > 0:
+                message += f"，逾期{late_days}天，产生逾期费用¥{total_late_fee:.2f}"
+            
+            return order, message
+            
+        except SQLAlchemyError as e:
+            db.rollback()
+            return None, f"归还失败: {str(e)}"
     
     @staticmethod
     def update_order(db: Session, order_id: int, **kwargs):
@@ -545,59 +612,69 @@ class RentalService:
                 
                 setattr(order, key, value)
         
-        db.commit()
+        db.flush()
         return True, "订单信息更新成功"
     
     @staticmethod
     def extend_rental(db: Session, order_id: int, new_return_date: date):
-        order = db.query(RentalOrder).filter(RentalOrder.id == order_id).first()
-        if not order:
-            return None, "订单不存在"
-        
-        if order.status != "confirmed":
-            return None, f"订单当前状态为{order.status}，无法续租"
-        
-        if new_return_date <= order.expected_return_date:
-            return None, "新的归还日期必须晚于当前预计归还日期"
-        
-        additional_days = (new_return_date - order.expected_return_date).days
-        additional_amount = additional_days * order.daily_price
-        
-        order.expected_return_date = new_return_date
-        order.total_amount += additional_amount
-        
-        db.commit()
-        db.refresh(order)
-        
-        return order, f"续租成功，增加{additional_days}天，额外费用¥{additional_amount}"
+        try:
+            order = db.query(RentalOrder).filter(RentalOrder.id == order_id).with_for_update().first()
+            if not order:
+                return None, "订单不存在"
+            
+            if order.status != "confirmed":
+                return None, f"订单当前状态为{order.status}，无法续租"
+            
+            if new_return_date <= order.expected_return_date:
+                return None, "新的归还日期必须晚于当前预计归还日期"
+            
+            additional_days = (new_return_date - order.expected_return_date).days
+            additional_amount = additional_days * order.daily_price
+            
+            order.expected_return_date = new_return_date
+            order.total_amount += additional_amount
+            
+            db.commit()
+            db.refresh(order)
+            
+            return order, f"续租成功，增加{additional_days}天，额外费用¥{additional_amount:.2f}"
+            
+        except SQLAlchemyError as e:
+            db.rollback()
+            return None, f"续租失败: {str(e)}"
     
     @staticmethod
     def cancel_order(db: Session, order_id: int, reason: str = ""):
-        order = db.query(RentalOrder).filter(RentalOrder.id == order_id).first()
-        if not order:
-            return False, "订单不存在"
-        
-        if order.status != "confirmed":
-            return False, f"订单当前状态为{order.status}，无法取消"
-        
-        order.status = "cancelled"
-        if reason:
-            order.notes = (order.notes or "") + f"\n取消原因: {reason}"
-        
-        ClothingService.update_clothing_status(db, order.clothing_id, "available")
-        
-        db.commit()
-        return True, "订单已取消"
+        try:
+            order = db.query(RentalOrder).filter(RentalOrder.id == order_id).with_for_update().first()
+            if not order:
+                return False, "订单不存在"
+            
+            if order.status != "confirmed":
+                return False, f"订单当前状态为{order.status}，无法取消"
+            
+            order.status = "cancelled"
+            if reason:
+                order.notes = (order.notes or "") + f"\n取消原因: {reason}"
+            
+            ClothingService.update_clothing_status(db, order.clothing_id, "available")
+            
+            db.commit()
+            return True, "订单已取消"
+            
+        except SQLAlchemyError as e:
+            db.rollback()
+            return False, f"取消订单失败: {str(e)}"
     
     @staticmethod
     def get_orders_by_status(db: Session, status: str):
         if status and not validate_order_status(status):
             return []
-        return db.query(RentalOrder).filter(RentalOrder.status == status).all()
+        return db.query(RentalOrder).filter(RentalOrder.status == status).order_by(RentalOrder.id).all()
     
     @staticmethod
     def get_orders_by_customer(db: Session, customer_id: int):
-        return db.query(RentalOrder).filter(RentalOrder.customer_id == customer_id).all()
+        return db.query(RentalOrder).filter(RentalOrder.customer_id == customer_id).order_by(RentalOrder.created_at.desc()).all()
     
     @staticmethod
     def get_orders_by_date_range(db: Session, start_date: date, end_date: date, date_type: str = "rental"):
@@ -619,7 +696,7 @@ class RentalService:
                 RentalOrder.actual_return_date <= end_date
             )
         
-        return query.all()
+        return query.order_by(RentalOrder.id).all()
     
     @staticmethod
     def get_overdue_orders(db: Session):
@@ -627,7 +704,7 @@ class RentalService:
         return db.query(RentalOrder).filter(
             RentalOrder.status == "confirmed",
             RentalOrder.expected_return_date < today
-        ).all()
+        ).order_by(RentalOrder.expected_return_date).all()
     
     @staticmethod
     def check_and_update_overdue_orders(db: Session):
@@ -637,11 +714,15 @@ class RentalService:
             RentalOrder.expected_return_date < today
         ).all()
         
+        count = 0
         for order in overdue_orders:
             order.status = "overdue"
+            count += 1
         
-        db.commit()
-        return len(overdue_orders)
+        if count > 0:
+            db.commit()
+        
+        return count
 
 class CleaningService:
     @staticmethod
@@ -654,22 +735,26 @@ class CleaningService:
         if not validate_positive_number(cost):
             return None, "清洗费用必须为非负数"
         
-        record = CleaningRecord(
-            clothing_id=clothing_id,
-            cleaned_date=date.today(),
-            cleaned_by=sanitize_string(cleaned_by, 100),
-            cleaning_method=sanitize_string(cleaning_method, 100),
-            cost=cost,
-            notes=sanitize_string(notes)
-        )
-        db.add(record)
-        
-        if clothing.status == "cleaning":
-            ClothingService.update_clothing_status(db, clothing_id, "available")
-        
-        db.commit()
-        db.refresh(record)
-        return record, "清洗记录添加成功"
+        try:
+            record = CleaningRecord(
+                clothing_id=clothing_id,
+                cleaned_date=date.today(),
+                cleaned_by=sanitize_string(cleaned_by, 100),
+                cleaning_method=sanitize_string(cleaning_method, 100),
+                cost=cost,
+                notes=sanitize_string(notes)
+            )
+            db.add(record)
+            
+            if clothing.status == "cleaning":
+                clothing.status = "available"
+            
+            db.commit()
+            db.refresh(record)
+            return record, "清洗记录添加成功"
+        except SQLAlchemyError as e:
+            db.rollback()
+            return None, f"添加清洗记录失败: {str(e)}"
     
     @staticmethod
     def get_cleaning_records(db: Session, clothing_id: int = None, 
@@ -717,27 +802,31 @@ class DamageService:
         if not validate_positive_number(compensation_amount):
             return None, "赔偿金额必须为非负数"
         
-        clothing = db.query(Clothing).filter(Clothing.id == clothing_id).first()
-        if not clothing:
-            return None, "服装不存在"
-        
-        damage_record = DamageRecord(
-            order_id=order_id,
-            clothing_id=clothing_id,
-            damage_date=date.today(),
-            damage_description=sanitize_string(damage_description),
-            repair_cost=repair_cost,
-            compensation_amount=compensation_amount,
-            status="reported",
-            notes=sanitize_string(notes)
-        )
-        db.add(damage_record)
-        
-        ClothingService.update_clothing_status(db, clothing_id, "damaged")
-        
-        db.commit()
-        db.refresh(damage_record)
-        return damage_record, "损坏记录添加成功"
+        try:
+            clothing = db.query(Clothing).filter(Clothing.id == clothing_id).first()
+            if not clothing:
+                return None, "服装不存在"
+            
+            damage_record = DamageRecord(
+                order_id=order_id,
+                clothing_id=clothing_id,
+                damage_date=date.today(),
+                damage_description=sanitize_string(damage_description),
+                repair_cost=repair_cost,
+                compensation_amount=compensation_amount,
+                status="reported",
+                notes=sanitize_string(notes)
+            )
+            db.add(damage_record)
+            
+            clothing.status = "damaged"
+            
+            db.commit()
+            db.refresh(damage_record)
+            return damage_record, "损坏记录添加成功"
+        except SQLAlchemyError as e:
+            db.rollback()
+            return None, f"报告损坏失败: {str(e)}"
     
     @staticmethod
     def get_damage_by_id(db: Session, damage_id: int):
@@ -750,29 +839,37 @@ class DamageService:
         if status not in valid_statuses:
             return None, f"无效的处理状态，有效状态: {valid_statuses}"
         
-        damage = db.query(DamageRecord).filter(DamageRecord.id == damage_id).first()
-        if not damage:
-            return None, "损坏记录不存在"
-        
-        damage.status = status
-        if actual_compensation is not None and validate_positive_number(actual_compensation):
-            damage.compensation_amount = actual_compensation
-        if notes:
-            damage.notes = (damage.notes or "") + f"\n处理备注: {notes}"
-        
-        if status in ["repaired", "compensated"]:
-            ClothingService.update_clothing_status(db, damage.clothing_id, "cleaning")
-        
-        db.commit()
-        return damage, "损坏记录已更新"
+        try:
+            damage = db.query(DamageRecord).filter(DamageRecord.id == damage_id).with_for_update().first()
+            if not damage:
+                return None, "损坏记录不存在"
+            
+            damage.status = status
+            if actual_compensation is not None and validate_positive_number(actual_compensation):
+                damage.compensation_amount = actual_compensation
+            if notes:
+                damage.notes = (damage.notes or "") + f"\n处理备注: {notes}"
+            
+            if status in ["repaired", "compensated"]:
+                clothing = db.query(Clothing).filter(Clothing.id == damage.clothing_id).first()
+                if clothing:
+                    clothing.status = "cleaning"
+            
+            db.commit()
+            return damage, "损坏记录已更新"
+        except SQLAlchemyError as e:
+            db.rollback()
+            return None, f"处理损坏失败: {str(e)}"
     
     @staticmethod
-    def get_damage_records(db: Session, status: str = None, 
+    def get_damage_records(db: Session, status: str = None, clothing_id: int = None,
                           start_date: date = None, end_date: date = None):
         query = db.query(DamageRecord)
         
         if status:
             query = query.filter(DamageRecord.status == status)
+        if clothing_id:
+            query = query.filter(DamageRecord.clothing_id == clothing_id)
         if start_date:
             query = query.filter(DamageRecord.damage_date >= start_date)
         if end_date:
